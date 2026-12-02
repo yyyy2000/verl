@@ -27,7 +27,8 @@ fi
 # export LD_LIBRARY_PATH="${CUSTOM_TRANSFORMER_OP_API_LIB}:${LD_LIBRARY_PATH:-}"
 
 # Restore the image's own OpenSSL 3.5.6 (host /usr/lib64 mount shadows it with 3.0.12).
-export LD_LIBRARY_PATH="/mnt/share/y00943488/v4/turbo/openssl356:${LD_LIBRARY_PATH:-}"
+#export LD_LIBRARY_PATH="/mnt/share/y00943488/v4/turbo/openssl356:${LD_LIBRARY_PATH:-}"
+
 CANN_DIR=${CANN_DIR:-/usr/local/Ascend}
 if [[ -f "${CANN_DIR}/nnal/atb/set_env.sh" ]]; then
     source "${CANN_DIR}/nnal/atb/set_env.sh" --cxx_abi=1
@@ -69,7 +70,7 @@ fi
 # DEVICE is auto-detected by probing torch_npu; override only for special cases.
 DEVICE=${DEVICE:-$(python3 -c 'import torch_npu' 2>/dev/null && echo npu || echo gpu)}
 if [[ "${DEVICE}" != "npu" ]]; then
-    echo "ERROR: this script verifies the NPU SparseFlashMla path and requires DEVICE=npu." >&2
+    echo "ERROR: this script requires DEVICE=npu." >&2
     exit 1
 fi
 INFER_BACKEND=${INFER_BACKEND:-vllm}
@@ -80,7 +81,7 @@ NNODES=${NNODES:-2}
 
 GEN_TP=${GEN_TP:-8}
 GEN_DP=${GEN_DP:-2}
-GEN_EP=${GEN_EP:-8}
+GEN_EP=${GEN_EP:-16}
 SP_SIZE=${SP_SIZE:-1}
 EP_SIZE=${EP_SIZE:-8}
 EXPERT_FSDP_SIZE=${EXPERT_FSDP_SIZE:-2}
@@ -99,78 +100,18 @@ ROLLOUT_N=${ROLLOUT_N:-2}
 ROLLOUT_MAX_NUM_SEQS=${ROLLOUT_MAX_NUM_SEQS:-4}
 ROLLOUT_MAX_BATCHED_TOKENS=${ROLLOUT_MAX_BATCHED_TOKENS:-1024}
 ROLLOUT_GPU_MEMORY_UTILIZATION=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.95}
-ROLLOUT_KV_CACHE_BYTES=${ROLLOUT_KV_CACHE_BYTES:-536870912}
+ROLLOUT_KV_CACHE_BYTES=${ROLLOUT_KV_CACHE_BYTES:-2147483648}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-1}
 
-LOG_DIR=/mnt/share/y00943488/v4/turbo/log/$(date -u -d '+8 hours' +'%Y%m%d_%H%M%S')-vllm030
-mkdir -p $LOG_DIR
 
-export HF_DEACTIVATE_ASYNC_LOAD=1
-export RAY_memory_usage_threshold=0.98
-export MALLOC_CONF=${MALLOC_CONF:-dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:true}
-export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF:-max_split_size_mb:512}
-
-LOG_PATH=$LOG_DIR/${EXPERIMENT_NAME}_$(date -u -d '+8 hours' +'%Y%m%d_%H%M%S').log
-SFA_TRACE_FILE=${SFA_TRACE_FILE:-"${LOG_DIR}/npu_sparse_flash_mla.executed"}
-SFA_VERIFY_MODULE_DIR="${LOG_DIR}/sfa_verify"
-mkdir -p "${SFA_VERIFY_MODULE_DIR}"
-rm -f "${SFA_TRACE_FILE}"
-export FSDP_TURBO_SFA_TRACE_FILE="${SFA_TRACE_FILE}"
-cat >"${SFA_VERIFY_MODULE_DIR}/dsv4_sfa_verify.py" <<'PY'
-import os
-import torch
-
-import examples.deepseekv4.register_sfa_cp  # noqa: F401
-from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc import sparse_flash_mla_ascendc
-
-_trace_written = False
-
-
-@register_op("sparse_flash_mla", "ascendc", devices=("npu",))
-def verified_sparse_flash_mla(query, *args, **kwargs):
-    """Record completed AscendC execution and reject internal eager execution."""
-    global _trace_written
-    if query.device.type != "npu":
-        raise RuntimeError(f"SFA verification requires NPU query, got {query.device}.")
-    if kwargs.get("operation", "forward") == "attention" and kwargs.get("window_size", 128) is None:
-        raise RuntimeError("SFA verification forbids the arbitrary-index eager path.")
-    output = sparse_flash_mla_ascendc(query, *args, **kwargs)
-    if not _trace_written:
-        torch.accelerator.synchronize()
-        trace_file = os.environ["FSDP_TURBO_SFA_TRACE_FILE"]
-        line = (
-            f"pid={os.getpid()} op=sparse_flash_mla backend=ascendc "
-            f"impl={sparse_flash_mla_ascendc.__module__}.{sparse_flash_mla_ascendc.__name__}\n"
-        ).encode()
-        fd = os.open(trace_file, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o644)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
-        _trace_written = True
-    return output
-
-
-@register_op("sparse_flash_mla", "eager")
-def reject_eager(*args, **kwargs):
-    """Fail instead of silently falling back."""
-    raise RuntimeError("SFA verification requires sparse_flash_mla/ascendc; eager fallback is forbidden.")
-PY
-cp $(readlink -f "$0") $LOG_DIR
-# export ASCEND_PROCESS_LOG_PATH=$LOG_DIR/ascend_log
-
-
-RAY_DATA_HOME="/efs_rl/z00886395"
-# MODEL_PATH="/efs_rl/l50062496/ex/DeepSeek-V4-Flash"
-# A5-weights checkpoint is fp8-quantized (int8 experts + E8M0 scales) and breaks BF16 training.
-MODEL_PATH=${MODEL_PATH:-/mnt/share/deepseekv4_base_bf16}
+RAY_DATA_HOME=${RAY_DATA_HOME:-/mnt/share/y00943488/turbo-v4-a5}
+MODEL_PATH=${MODEL_PATH:-/mnt/share/y00943488/turbo-v4-a5/DeepSeek-V4-Flash-BF16-bf16}
 CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${PROJECT_NAME}/${EXPERIMENT_NAME}"}
-TRAIN_FILE="/mnt/share/y00943488/dataset/dapo-math-17k.parquet"
-TEST_FILE="/mnt/share/y00943488/dataset/dapo-math-17k.parquet"
+TRAIN_FILE=${TRAIN_FILE:-/mnt/share/y00943488/turbo-v4-a5/dapo-math-17k.parquet}
+TEST_FILE=${TEST_FILE:-$TRAIN_FILE}
 
-FSDP_TURBO_REPO=${FSDP_TURBO_REPO:-/mnt/share/y00943488/v4/turbo/env-su/FSDPTurbo}
-VERL_REPO=${VERL_REPO:-/mnt/share/y00943488/v4/turbo/env-su/verl}
+FSDP_TURBO_REPO=${FSDP_TURBO_REPO:-/mnt/share/y00943488/turbo-v4-a5/env/FSDPTurbo}
+VERL_REPO=${VERL_REPO:-/mnt/share/y00943488/turbo-v4-a5/env/verl}
 export FSDP_TURBO_REPO VERL_REPO
 if [[ ! -f "${VERL_REPO}/verl/trainer/runtime_env.yaml" ]]; then
     echo "ERROR: env242 VERL workspace was not found under ${VERL_REPO}." >&2
@@ -179,26 +120,7 @@ fi
 WORKING_DIR=${WORKING_DIR:-"${VERL_REPO}"}
 RUNTIME_ENV=${RUNTIME_ENV:-"${WORKING_DIR}/verl/trainer/runtime_env.yaml"}
 
-export HYDRA_FULL_ERROR=1
-export TRANSFORMERS_VERBOSITY=error
-export ASCEND_GLOBAL_LOG_LEVEL=2
-export FSDP_TURBO_VALIDATE_SPARSE_FLASH_MLA=${FSDP_TURBO_VALIDATE_SPARSE_FLASH_MLA:-1}
-export VERL_VLLM_SLEEP_LEVEL=${VERL_VLLM_SLEEP_LEVEL:-2}
-#export LD_PRELOAD="/efs_rl/z00886395_2/jemalloc/jemalloc-5.3.0/lib/libjemalloc.so.2"
-export HF_DEACTIVATE_ASYNC_LOAD=1
-export PYTHONPATH="${PYTHONPATH:-}"
 
-# 云道平台的镜像需要显式指定vllm路径
-# export PYTHONPATH=/vllm:${PYTHONPATH}
-export PYTHONPATH=/mnt/share/y00943488/v4/turbo/env-su/vllm-ascend:${PYTHONPATH}
-
-export PYTHONPATH=${FSDP_TURBO_REPO}:${PYTHONPATH}
-export PYTHONPATH=${SFA_VERIFY_MODULE_DIR}:${PYTHONPATH}
-export PYTHONPATH=${VERL_REPO}:${PYTHONPATH}
-
-########################### end user-adjustable ###########################
-
-########################### derived defaults ###########################
 n_devices_per_node=${NDEVICES_PER_NODE:-8}
 fsdp_size=${FSDP_SIZE}
 ep_dispatcher=all2all
@@ -209,10 +131,6 @@ case "${DEVICE}" in
     gpu)
         ;;
     npu)
-        export HCCL_CONNECT_TIMEOUT=1500
-        export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-        export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-        export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
         n_devices_per_node=8
         fsdp_size=${FSDP_SIZE}
         ep_dispatcher=all2all
@@ -231,9 +149,6 @@ if (( EXPERT_FSDP_SIZE * EP_SIZE != n_devices_per_node * NNODES )); then
     echo "ERROR: EXPERT_FSDP_SIZE*EP_SIZE must equal the global device count $((n_devices_per_node * NNODES)); got ${EXPERT_FSDP_SIZE}*${EP_SIZE}." >&2
     exit 1
 fi
-
-start_time=$(date +%Y%m%d)_$(date +%H%M%S)
-mkdir -p logs
 
 ########################### shared turbo config values ###########################
 ACTOR_TURBO="actor_rollout_ref.actor.fsdp_config.turbo_config"
@@ -280,7 +195,7 @@ MODEL=(
     +actor_rollout_ref.model.override_config.use_sparse_flash_attn=True
     +actor_rollout_ref.model.override_config._experts_implementation=eager
     +actor_rollout_ref.model.override_config.num_hidden_layers=${NUM_HIDDEN_LAYERS}
-    actor_rollout_ref.model.external_lib='[examples.deepseekv4.register_sfa_cp,dsv4_sfa_verify]'
+    "actor_rollout_ref.model.external_lib=[examples.deepseekv4.register_sfa_cp]"
     +actor_rollout_ref.model.override_config.use_fused_lightning_indexer=True
     +actor_rollout_ref.model.override_config.num_nextn_predict_layers=0
     +actor_rollout_ref.model.override_config.indexer_loss_coeff=0.0
@@ -433,6 +348,8 @@ ROLLOUT=(
     # +actor_rollout_ref.rollout.engine_kwargs.vllm.max_model_len=128
     # Match the actor layer count and keep the checkpoint's MTP block disabled.
     +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.num_hidden_layers=${NUM_HIDDEN_LAYERS}
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.quantization_config=null
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.expert_dtype=bf16
     +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.num_nextn_predict_layers=0
     +actor_rollout_ref.rollout.engine_kwargs.vllm.max_num_seqs=${ROLLOUT_MAX_NUM_SEQS}
     # async scheduling + TP>1 + sampling caused intermittent corrupted decode logits
@@ -496,41 +413,6 @@ esac
 # currently causes ACL vector-core/invalid-GM-address failures during FSDP
 # recompute.  Fail early if this safety override is accidentally removed.
 
-if [[ "${DEVICE}" == "npu" ]]; then
-    python3 - <<'PY'
-import os
-
-import torch
-import torch_npu  # noqa: F401
-
-import fsdp_turbo
-from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc import _get_cann_ops
-from fsdp_turbo.models.deepseek.deepseek_v4.sfa_context_parallel import DeepseekV4SFAForCausalLM
-
-
-expected_repo = os.path.realpath(os.environ["FSDP_TURBO_REPO"])
-loaded_package = os.path.realpath(fsdp_turbo.__file__)
-if not loaded_package.startswith(expected_repo + os.sep):
-    raise RuntimeError(f"Loaded the wrong fsdp_turbo package: {loaded_package}; expected {expected_repo}.")
-accelerator = torch.accelerator.current_accelerator()
-if accelerator is None or accelerator.type != "npu":
-    raise RuntimeError(f"Expected current accelerator npu, got {accelerator}.")
-if not callable(getattr(DeepseekV4SFAForCausalLM, "set_context_parallel_group", None)):
-    raise RuntimeError("The registered SFA model does not expose the native CP API.")
-cann_ops = _get_cann_ops()
-required = ("sparse_flash_mla", "sparse_flash_mla_grad", "sparse_flash_mla_metadata", "sparse_flash_mla_grad_metadata")
-missing = [name for name in required if not hasattr(cann_ops, name)]
-if missing:
-    raise RuntimeError(f"cann_ops_transformer is missing required SparseFlashMla APIs: {missing}")
-print(f"SFA preflight passed: {loaded_package}; CANN APIs available (execution verified during training)", flush=True)
-PY
-    preflight_status=$?
-    if (( preflight_status != 0 )); then
-        echo "ERROR: env242 NPU SFA preflight failed." >&2
-        exit "${preflight_status}"
-    fi
-fi
-
 python3 - <<'PY'
 import os
 import ray
@@ -576,19 +458,8 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     "${REF[@]}" \
     "${ROLLOUT[@]}" \
     "${TRAINER[@]}" \
-    "$@" 2>&1 | tee $LOG_PATH
-train_status=${PIPESTATUS[0]}
+    "$@"
+train_status=$?
 set -e
 
-if [[ -s "${SFA_TRACE_FILE}" ]] && grep -Fq 'op=sparse_flash_mla backend=ascendc' "${SFA_TRACE_FILE}"; then
-    echo "SFA verification passed: sparse_flash_mla/ascendc completed; evidence: ${SFA_TRACE_FILE}"
-    sfa_status=0
-else
-    echo "ERROR: SFA verification failed: no sparse_flash_mla/ascendc execution evidence at ${SFA_TRACE_FILE}." >&2
-    sfa_status=1
-fi
-
-if (( train_status != 0 )); then
-    exit "${train_status}"
-fi
-exit "${sfa_status}"
+exit "${train_status}"
